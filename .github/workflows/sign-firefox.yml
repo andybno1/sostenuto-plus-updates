@@ -1,0 +1,80 @@
+# Signs the Sostenuto+ Firefox add-on with Mozilla and publishes it so installed copies update themselves.
+#
+# To release a new Firefox version:
+#   1. Run build.cmd on the PC (the version comes from build-config.json).
+#   2. Here on GitHub: Releases > Draft a new release. Tag: v<version> (e.g. v2.0.1) > "Create new tag".
+#      Attach dist\Sostenuto+-firefox-<version>.zip and click "Publish release".
+#   3. This workflow sends it to Mozilla for signing (unlisted), replaces the zip with the signed .xpi
+#      and updates updates.json. Firefox installs pick the new version up within about a day.
+#
+# Needs two repository secrets (Settings > Secrets and variables > Actions), created at
+# addons.mozilla.org > Developer Hub > Manage API Keys:  AMO_JWT_ISSUER  and  AMO_JWT_SECRET
+
+name: Sign and publish Firefox add-on
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firefox-release
+  cancel-in-progress: false
+
+jobs:
+  sign-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Get the unsigned zip from the release
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          mkdir -p in out ext
+          gh release download "$TAG" --pattern '*firefox*.zip' --dir in
+          ZIP=$(ls in/*.zip | head -n 1)
+          unzip -q "$ZIP" -d ext
+          MANIFEST_VERSION=$(jq -r .version ext/manifest.json)
+          ADDON_ID=$(jq -r .browser_specific_settings.gecko.id ext/manifest.json)
+          if [ "$MANIFEST_VERSION" != "$VERSION" ]; then
+            echo "::error::Release tag $TAG does not match the zip's version $MANIFEST_VERSION - tag it v$MANIFEST_VERSION."
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "ADDON_ID=$ADDON_ID" >> "$GITHUB_ENV"
+          echo "UNSIGNED_ZIP=$(basename "$ZIP")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Sign with Mozilla (unlisted)
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: npx --yes web-ext@8 sign --source-dir ext --artifacts-dir out --channel unlisted --approval-timeout 1800000
+
+      - name: Publish the signed file and update updates.json
+        run: |
+          set -euo pipefail
+          XPI="sostenuto-plus-$VERSION.xpi"
+          mv "$(ls out/*.xpi | head -n 1)" "out/$XPI"
+          gh release upload "$TAG" "out/$XPI" --clobber
+          gh release delete-asset "$TAG" "$UNSIGNED_ZIP" --yes
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/$XPI"
+          jq -n --arg id "$ADDON_ID" --arg v "$VERSION" --arg u "$URL" \
+            '{addons: {($id): {updates: [{version: $v, update_link: $u}]}}}' > updates.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add updates.json
+          git commit -m "Firefox $VERSION"
+          git push origin HEAD:main
